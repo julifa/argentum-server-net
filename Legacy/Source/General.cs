@@ -414,6 +414,7 @@ namespace Legacy
 
                 Declaraciones.MaxUsers = 0;
                 ES.LoadSini();
+                WorldLore.Load();
                 ES.CargaApuestas();
                 CargaNpcsDat();
                 ES.LoadOBJData();

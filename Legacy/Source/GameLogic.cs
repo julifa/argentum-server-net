@@ -1035,7 +1035,7 @@ namespace Legacy
                                             Stat = Stat + " <" + modGuilds.GuildName(withBlock2.GuildIndex) + ">";
                                         }
 
-                                        if (withBlock2.desc.Length > 0)
+                                        if (!string.IsNullOrEmpty(withBlock2.desc))
                                         {
                                             Stat = "Ves a " + withBlock2.name + Stat + " - " + withBlock2.desc;
                                         }
@@ -1217,7 +1217,7 @@ namespace Legacy
                                     }
                                 }
 
-                                if (Declaraciones.Npclist[TempCharIndex].desc.Length > 1)
+                                if (!string.IsNullOrEmpty(Declaraciones.Npclist[TempCharIndex].desc) && Declaraciones.Npclist[TempCharIndex].desc.Length > 1)
                                 {
                                     Protocol.WriteChatOverHead(UserIndex, Declaraciones.Npclist[TempCharIndex].desc, Declaraciones.Npclist[TempCharIndex].Char_Renamed.CharIndex, ColorTranslator.ToOle(Color.White));
                                 }
@@ -1294,7 +1294,7 @@ namespace Legacy
 
             catch (Exception ex)
             {
-                Console.WriteLine("Error in InRangoVision: " + ex.Message);
+                Console.WriteLine("Error in LookAtTile: " + ex.Message + Environment.NewLine + ex.StackTrace);
                 string argdesc = "Error en LookAtTile. Error " + ex.GetType().Name + " : " + ex.Message;
                 General.LogError(ref argdesc);
             }

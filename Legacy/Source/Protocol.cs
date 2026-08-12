@@ -1188,7 +1188,7 @@ namespace Legacy
 
             catch (Exception ex)
             {
-                Console.WriteLine("Error in HandleIncomingData: " + ex.Message);
+                Console.WriteLine("Error in HandleIncomingData: " + ex.Message + Environment.NewLine + ex.StackTrace);
             }
         }
 
@@ -2358,6 +2358,15 @@ namespace Legacy
 
                     if (Migration.migr_LenB(Chat) != 0)
                     {
+                        // --- IA local (Ollama): comando directo "#ia <mensaje>" hacia el NPC seleccionado ---
+                        // Ver 1_arquitectura_e_intercepcion.md. Si el mensaje es consumido por el sistema
+                        // de IA no se retransmite como charla normal (no aparece como globo de texto).
+                        if (NPCs.TryHandleAIChat(UserIndex, Chat))
+                        {
+                            withBlock.incomingData.CopyBuffer(ref buffer);
+                            return;
+                        }
+
                         // Analize chat...
                         Statistics.ParseChat(ref Chat);
 
@@ -18941,8 +18950,23 @@ namespace Legacy
             }
             catch (Exception ex)
             {
-                onRetry();
-                tryAction(); // Reintenta una sola vez
+                try
+                {
+                    onRetry();
+                    tryAction(); // Reintenta una sola vez
+                }
+                catch (Exception retryEx)
+                {
+                    // Si el segundo intento tambien falla (ej. buffer de un usuario en estado
+                    // invalido), no dejamos que la excepcion se propague: un solo paquete
+                    // problematico de un usuario no puede tirar abajo el proceso entero.
+                    // Ver hallazgo real: onRetry() == FlushBuffer(), que en caso de fallo de
+                    // envio puede terminar cerrando al usuario (Cerrar_Usuario), el cual a su
+                    // vez puede volver a escribirle mensajes -> reentra aca -> sin este catch,
+                    // un buffer corrupto encadenaba llamadas hasta un StackOverflowException
+                    // (no capturable en .NET) que mataba todo el server.
+                    Console.WriteLine("Error in RetryOnceIfNotEnoughSpace: " + ex.Message + " | reintento: " + retryEx.Message);
+                }
             }
         }
     }

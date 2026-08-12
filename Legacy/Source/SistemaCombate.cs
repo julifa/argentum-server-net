@@ -864,19 +864,32 @@ namespace Legacy
 
                 if (Declaraciones.Npclist[Victima].Stats.MinHp < 1)
                 {
-                    withBlock.Movement = withBlock.flags.OldMovement;
-
-                    if (Migration.migr_LenB(withBlock.flags.AttackedBy) != 0)
+                    // Ver 5_lastdance.md: si el atacante esta en modo escolta, terminar un
+                    // combate NO debe hacerlo volver a su Movement original (eso "lo perdia"
+                    // como escolta despues de cada muerte). Solo libera el objetivo muerto.
+                    if (withBlock.EscortingUserIndex > 0)
                     {
-                        withBlock.Hostile = withBlock.flags.OldHostil;
+                        withBlock.TargetNPC = 0;
+                    }
+                    else
+                    {
+                        withBlock.Movement = withBlock.flags.OldMovement;
+
+                        if (Migration.migr_LenB(withBlock.flags.AttackedBy) != 0)
+                        {
+                            withBlock.Hostile = withBlock.flags.OldHostil;
+                        }
+
+                        if (withBlock.MaestroUser > 0)
+                        {
+                            NPCs.FollowAmo(Atacante);
+                        }
                     }
 
-                    if (withBlock.MaestroUser > 0)
-                    {
-                        NPCs.FollowAmo(Atacante);
-                    }
-
-                    NPCs.MuereNpc(Victima, withBlock.MaestroUser);
+                    // Si es una mascota real le acreditamos el kill a su MaestroUser; si es
+                    // un NPC en modo escolta (ver AI.SeguirEscolta), al jugador que escolta.
+                    short killCredit = withBlock.MaestroUser > 0 ? withBlock.MaestroUser : withBlock.EscortingUserIndex;
+                    NPCs.MuereNpc(Victima, killCredit);
                 }
             }
         }

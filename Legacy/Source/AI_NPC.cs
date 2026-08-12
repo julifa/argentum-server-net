@@ -16,6 +16,8 @@ namespace Legacy
             SigueAmo = 8,
             NpcAtacaNpc = 9,
             NpcPathfinding = 10,
+            // Ver 5_lastdance.md / seguimiento pedido por chat con IA (NPCs.SetEscort)
+            SigueEscolta = 30,
             // Pretorianos
             SacerdotePretorianoAi = 20,
             GuerreroPretorianoAi = 21,
@@ -601,7 +603,9 @@ namespace Legacy
         {
             {
                 ref var withBlock = ref Declaraciones.Npclist[NpcIndex];
-                if (withBlock.MaestroUser == 0)
+                // No pisar el modo escolta (ver AI.SeguirEscolta): mismo motivo que el chequeo
+                // de MaestroUser, pero para NPCs escoltados en vez de mascotas reales.
+                if (withBlock.MaestroUser == 0 && withBlock.EscortingUserIndex == 0)
                 {
                     withBlock.Movement = withBlock.flags.OldMovement;
                     withBlock.Hostile = withBlock.flags.OldHostil;
@@ -831,6 +835,199 @@ namespace Legacy
             RestoreOldMovement(NpcIndex);
         }
 
+        // Modo "escolta" pedido por chat con IA (ver NPCs.SetEscort). Usa EscortingUserIndex
+        // en vez de MaestroUser para no interferir con el sistema real de mascotas.
+        //
+        // OJO: a diferencia de SeguirAmo, la escolta solo se cancela cuando el jugador
+        // realmente ya no esta disponible. Estar CERCA (distancia <= 3) no la cancela: es el
+        // caso normal "no tengo nada que hacer este tick". Cancelarla ahi rompia todo, porque
+        // para pedirle "seguime" hay que estar justamente al lado del NPC.
+        private static void SeguirEscolta(short NpcIndex)
+        {
+            ref var withBlock = ref Declaraciones.Npclist[NpcIndex];
+            short UI = withBlock.EscortingUserIndex;
+
+            // Jugador invalido, desconectado o muerto: recien ahi se termina la escolta.
+            // Cambiar de mapa YA NO la corta (ver WarpEscortToUser): el NPC te acompaña.
+            if (UI <= 0 || UI > Declaraciones.MaxUsers
+                || !Declaraciones.UserList[UI].flags.UserLogged
+                || Declaraciones.UserList[UI].flags.Muerto == 1)
+            {
+                DetenerEscolta(NpcIndex);
+                return;
+            }
+
+            // El jugador cambio de mapa: lo seguimos en vez de quedarnos atras.
+            if (Declaraciones.UserList[UI].Pos.Map != withBlock.Pos.Map)
+            {
+                NPCs.WarpEscortToUser(NpcIndex, UI);
+                return;
+            }
+
+            // Peleando contra un jugador (p.ej. lo atacaron a el en defensa propia): este
+            // tick no camina, pero sigue escoltando.
+            if (withBlock.Target != 0)
+                return;
+
+            // Modo combate: si esta habilitado, prioriza pelear contra NPCs hostiles antes
+            // que seguir caminando. Cuando no queda ningun hostil cerca, vuelve a seguir.
+            // "seguime" reciente (EscortFollowUntil) le gana: mientras dura la ventana, no
+            // busca pelea aunque el combate siga habilitado.
+            if (withBlock.EscortCombatEnabled && Migration.GetTickCount() >= withBlock.EscortFollowUntil)
+            {
+                if (withBlock.TargetNPC != 0 && !ObjetivoEscoltaValido(NpcIndex, withBlock.TargetNPC))
+                    withBlock.TargetNPC = 0;
+
+                if (withBlock.TargetNPC == 0)
+                    withBlock.TargetNPC = BuscarHostilParaEscolta(NpcIndex);
+
+                if (withBlock.TargetNPC != 0)
+                {
+                    AtacarObjetivoEscolta(NpcIndex, withBlock.TargetNPC);
+                    return;
+                }
+            }
+
+            // No lo ve (invisible/oculto): no puede seguirlo ahora, pero no lo abandona.
+            if (Declaraciones.UserList[UI].flags.invisible != 0 || Declaraciones.UserList[UI].flags.Oculto != 0)
+                return;
+
+            // Ya esta al lado: nada que hacer, mantiene la escolta activa.
+            if (Matematicas.Distancia(ref withBlock.Pos, ref Declaraciones.UserList[UI].Pos) <= 3)
+                return;
+
+            // Movimiento en linea recta (igual que las mascotas). Si la direccion principal
+            // esta bloqueada (paredes, mostradores de las tiendas), probamos el otro eje para
+            // poder rodear el obstaculo en vez de quedar trabado contra la pared.
+            var posAntes = withBlock.Pos;
+
+            byte tHeading = (byte)Extra.FindDirection(ref withBlock.Pos, ref Declaraciones.UserList[UI].Pos);
+            NPCs.MoveNPCChar(NpcIndex, tHeading);
+
+            if (withBlock.Pos.X == posAntes.X && withBlock.Pos.Y == posAntes.Y)
+            {
+                byte alterna = HeadingAlternativo(tHeading, ref posAntes, ref Declaraciones.UserList[UI].Pos);
+                if (alterna != tHeading)
+                    NPCs.MoveNPCChar(NpcIndex, alterna);
+            }
+        }
+
+        // Un NPC hostil (Hostile != 0) que este vivo y en el mismo mapa sigue siendo un
+        // objetivo valido para el modo combate de la escolta.
+        private static bool ObjetivoEscoltaValido(short NpcIndex, int TargetNpcIndex)
+        {
+            if (TargetNpcIndex <= 0 || TargetNpcIndex > Declaraciones.MAXNPCS)
+                return false;
+
+            ref var target = ref Declaraciones.Npclist[TargetNpcIndex];
+            return target.flags.NPCActive && target.Hostile != 0 && target.Pos.Map == Declaraciones.Npclist[NpcIndex].Pos.Map;
+        }
+
+        // Busca el NPC hostil mas cercano dentro del rango de vision. Se usa solo mientras
+        // dura la escolta y el modo combate esta habilitado (ver EscortCombatEnabled).
+        private static short BuscarHostilParaEscolta(short NpcIndex)
+        {
+            ref var withBlock = ref Declaraciones.Npclist[NpcIndex];
+            short mejor = 0;
+            int mejorDistancia = int.MaxValue;
+
+            var loopToY = withBlock.Pos.Y + RANGO_VISION_Y;
+            for (int Y = withBlock.Pos.Y - RANGO_VISION_Y; Y <= loopToY; Y++)
+            {
+                var loopToX = withBlock.Pos.X + RANGO_VISION_X;
+                for (int X = withBlock.Pos.X - RANGO_VISION_X; X <= loopToX; X++)
+                {
+                    if (X < Declaraciones.MinXBorder || X > Declaraciones.MaxXBorder || Y < Declaraciones.MinYBorder || Y > Declaraciones.MaxYBorder)
+                        continue;
+
+                    short NI = Declaraciones.MapData[withBlock.Pos.Map, X, Y].NpcIndex;
+                    if (NI <= 0 || NI == NpcIndex)
+                        continue;
+
+                    ref var candidato = ref Declaraciones.Npclist[NI];
+                    if (!candidato.flags.NPCActive || candidato.Hostile == 0)
+                        continue;
+
+                    int distancia = Matematicas.Distancia(ref withBlock.Pos, ref candidato.Pos);
+                    if (distancia < mejorDistancia)
+                    {
+                        mejorDistancia = distancia;
+                        mejor = NI;
+                    }
+                }
+            }
+
+            return mejor;
+        }
+
+        // Ataca al objetivo del modo combate combinando hechizos y golpes (ver
+        // NPCs.EnsureCombatCapable, que le da un hechizo basico si no tenia ninguno propio
+        // configurado en Npcs.dat). Lejos: hechizo si tiene. Al lado: alterna entre hechizo y
+        // golpe si tiene ambos, sino solo golpe. Si no tiene ninguno de los dos, se acerca
+        // nomas (no hay forma de dañar sin datos de combate).
+        private static void AtacarObjetivoEscolta(short NpcIndex, int TargetNpcIndex)
+        {
+            ref var withBlock = ref Declaraciones.Npclist[NpcIndex];
+            short targetIndex = (short)TargetNpcIndex;
+            bool tieneHechizos = withBlock.flags.LanzaSpells > 0;
+            bool adyacente = Matematicas.Distancia(ref withBlock.Pos, ref Declaraciones.Npclist[TargetNpcIndex].Pos) <= 1;
+
+            if (!adyacente)
+            {
+                if (tieneHechizos)
+                    NpcLanzaUnSpellSobreNpc(NpcIndex, targetIndex);
+                else
+                {
+                    byte tHeading = (byte)Extra.FindDirection(ref withBlock.Pos, ref Declaraciones.Npclist[TargetNpcIndex].Pos);
+                    NPCs.MoveNPCChar(NpcIndex, tHeading);
+                }
+                return;
+            }
+
+            if (tieneHechizos && Matematicas.RandomNumber(1, 2) == 1)
+                NpcLanzaUnSpellSobreNpc(NpcIndex, targetIndex);
+            else
+                SistemaCombate.NpcAtacaNpc(NpcIndex, targetIndex);
+        }
+
+        // Devuelve la direccion del otro eje hacia el objetivo, para intentar rodear un
+        // obstaculo cuando la direccion principal quedo bloqueada.
+        private static byte HeadingAlternativo(byte headingBloqueado, ref Declaraciones.WorldPos origen, ref Declaraciones.WorldPos destino)
+        {
+            bool bloqueadoEnVertical = headingBloqueado == (byte)Declaraciones.eHeading.NORTH || headingBloqueado == (byte)Declaraciones.eHeading.SOUTH;
+
+            if (bloqueadoEnVertical)
+            {
+                if (destino.X > origen.X)
+                    return (byte)Declaraciones.eHeading.EAST;
+                if (destino.X < origen.X)
+                    return (byte)Declaraciones.eHeading.WEST;
+            }
+            else
+            {
+                if (destino.Y > origen.Y)
+                    return (byte)Declaraciones.eHeading.SOUTH;
+                if (destino.Y < origen.Y)
+                    return (byte)Declaraciones.eHeading.NORTH;
+            }
+
+            return headingBloqueado;
+        }
+
+        private static void DetenerEscolta(short NpcIndex)
+        {
+            ref var withBlock = ref Declaraciones.Npclist[NpcIndex];
+            short UI = withBlock.EscortingUserIndex;
+            if (UI > 0 && UI <= Declaraciones.MaxUsers && Declaraciones.UserList[UI].EscortingNpc == NpcIndex)
+                Declaraciones.UserList[UI].EscortingNpc = 0;
+
+            withBlock.EscortingUserIndex = 0;
+            withBlock.EscortCombatEnabled = false;
+            withBlock.TargetNPC = 0;
+            withBlock.Movement = withBlock.flags.OldMovement;
+            withBlock.Hostile = withBlock.flags.OldHostil;
+        }
+
         private static void AiNpcAtacaNpc(short NpcIndex)
         {
             // ***************************************************
@@ -1044,7 +1241,13 @@ namespace Legacy
                 {
                     ref var withBlock = ref Declaraciones.Npclist[NpcIndex];
                     // <<<<<<<<<<< Ataques >>>>>>>>>>>>>>>>
-                    if (withBlock.MaestroUser == 0)
+                    // Los NPCs en modo escolta (ver AI.SeguirEscolta / NPCs.SetEscort) no deben
+                    // entrar a la busqueda de objetivo propia del tipo de NPC (guardia, hostil,
+                    // etc.): esa logica termina en RestoreOldMovement, que pisaria Movement de
+                    // vuelta a SigueEscolta -> el tipo original en cada tick, dejando al NPC
+                    // "escoltando" pero sin moverse ni atacar nunca. El combate de la escolta
+                    // ya lo maneja el propio SeguirEscolta via el switch de abajo.
+                    if (withBlock.MaestroUser == 0 && withBlock.EscortingUserIndex == 0)
                     {
                         // Busca a alguien para atacar
                         // ï¿½Es un guardia?
@@ -1139,6 +1342,14 @@ namespace Legacy
                                     NPCs.MoveNPCChar(NpcIndex, Convert.ToByte(Matematicas.RandomNumber((int)Declaraciones.eHeading.NORTH, (int)Declaraciones.eHeading.WEST)));
                                 }
 
+                                break;
+                            }
+
+                        case TipoAI.SigueEscolta:
+                            {
+                                if (withBlock.flags.Inmovilizado == 1)
+                                    return;
+                                SeguirEscolta(NpcIndex);
                                 break;
                             }
 

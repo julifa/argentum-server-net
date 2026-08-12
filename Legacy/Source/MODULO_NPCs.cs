@@ -1,5 +1,9 @@
 ﻿using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Drawing;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using Microsoft.VisualBasic;
 
 namespace Legacy
@@ -1205,6 +1209,11 @@ namespace Legacy
                 withBlock.TipoItems = Convert.ToInt16(Migration.ParseVal(Leer.GetValue("NPC" + NpcNumber, "TipoItems")));
 
                 withBlock.Ciudad = Convert.ToByte(Migration.ParseVal(Leer.GetValue("NPC" + NpcNumber, "Ciudad")));
+
+                // --- IA local (Ollama) - ver 1_arquitectura_e_intercepcion.md ---
+                withBlock.IsAIEnabled = Convert.ToByte(Migration.ParseVal(Leer.GetValue("NPC" + NpcNumber, "IsAIEnabled"))) == 1;
+                withBlock.PersonalityPrompt = Leer.GetValue("NPC" + NpcNumber, "PersonalityPrompt");
+                withBlock.MemoryHistory = new List<string>();
             }
 
             // Update contadores de NPCs
@@ -1215,6 +1224,415 @@ namespace Legacy
             // Devuelve el nuevo Indice
             OpenNPCRet = NpcIndex;
             return OpenNPCRet;
+        }
+
+        // --- IA local (Ollama) - ver 1_arquitectura_e_intercepcion.md ---
+
+        // Comando directo que el jugador usa para dirigirse al NPC seleccionado.
+        // OJO: no puede empezar con "/" (el cliente original filtra todo lo que empieza con
+        // "/" contra una tabla fija de comandos conocidos en ProtocolCmdParse.bas y descarta
+        // silenciosamente cualquiera que no reconozca, sin mandar nada al server), ni con "\"
+        // (susurro) ni con "-" (gritar). Cualquier otro prefijo cae en la rama por defecto y
+        // se manda como Talk normal, que es lo que necesitamos interceptar aca.
+        private const string AICommand = "#ia";
+
+        // Cantidad maxima de intercambios que se conservan en memoria por NPC (ver 3_sistema_contexto_lore.md).
+        private const int AI_MAX_HISTORY = 6;
+
+        // Longitud maxima de un mensaje dirigido a un NPC. Evita retener texto arbitrariamente
+        // largo (ReadASCIIString admite hasta ~32KB) que luego se reenviaria como contexto al LLM.
+        private const int AI_MAX_MESSAGE_LENGTH = 150;
+
+        // Longitud maxima de la respuesta del NPC que se manda al cliente. Ollama no tiene
+        // limite de longitud de por si, y el cliente clasico (buffers de texto fijos de VB6)
+        // no esta pensado para globos de texto arbitrariamente largos.
+        private const int AI_MAX_REPLY_LENGTH = 150;
+
+        // '
+        // Intercepta el comando "#ia <mensaje>" dentro de un paquete de chat normal (Talk).
+        // Si el mensaje va dirigido a un NPC con IA habilitada, lo encola en su historial
+        // local y devuelve true para que el llamador NO lo retransmita como charla comun.
+        // Devuelve false si el mensaje no es un comando de IA (charla normal, sigue su curso).
+        //
+        // @param UserIndex Usuario que envio el mensaje.
+        // @param Chat Texto crudo recibido en el paquete Talk.
+
+        public static bool TryHandleAIChat(short UserIndex, string Chat)
+        {
+            if (string.IsNullOrEmpty(Chat) || !Chat.StartsWith(AICommand, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            // Evita falsos positivos como "#iaXYZ"; exige "#ia" seguido de fin de cadena o espacio.
+            if (Chat.Length > AICommand.Length && !char.IsWhiteSpace(Chat[AICommand.Length]))
+                return false;
+
+            string message = Chat.Length > AICommand.Length ? Chat.Substring(AICommand.Length).Trim() : string.Empty;
+            if (message.Length > AI_MAX_MESSAGE_LENGTH)
+                message = message.Substring(0, AI_MAX_MESSAGE_LENGTH);
+
+            ref var user = ref Declaraciones.UserList[UserIndex];
+            short npcIndex = user.flags.TargetNPC;
+
+            // El jugador debe tener un NPC seleccionado (doble click sobre el, ver Acciones.cs).
+            if (npcIndex <= 0 || npcIndex > Declaraciones.MAXNPCS || !Declaraciones.Npclist[npcIndex].flags.NPCActive)
+            {
+                Protocol.WriteConsoleMsg(UserIndex, "No tienes ningún NPC seleccionado. Haz doble click sobre el NPC antes de usar #ia.", Protocol.FontTypeNames.FONTTYPE_INFO);
+                return true;
+            }
+
+            if (Matematicas.Distancia(ref Declaraciones.Npclist[npcIndex].Pos, ref user.Pos) > 3)
+            {
+                Protocol.WriteConsoleMsg(UserIndex, "Estás demasiado lejos del NPC para hablarle.", Protocol.FontTypeNames.FONTTYPE_INFO);
+                return true;
+            }
+
+            ref var npc = ref Declaraciones.Npclist[npcIndex];
+
+            // Pedido por chat con IA: "seguime"/"atacá" tienen que funcionar en cualquier NPC
+            // que no sea un monstruo (criatura comun, dragon o pretoriano), aunque el NPC no
+            // tenga la charla completa por LLM habilitada en el .dat (IsAIEnabled). Los
+            // monstruos siguen exigiendo IsAIEnabled explicito, como antes.
+            bool esMonstruo = npc.NPCtype == Declaraciones.eNPCType.Comun || npc.NPCtype == Declaraciones.eNPCType.DRAGON || npc.NPCtype == Declaraciones.eNPCType.Pretoriano;
+
+            if (!npc.IsAIEnabled && esMonstruo)
+            {
+                Protocol.WriteConsoleMsg(UserIndex, npc.name + " no tiene un dialogo de IA habilitado.", Protocol.FontTypeNames.FONTTYPE_INFO);
+                return true;
+            }
+
+            if (string.IsNullOrEmpty(message))
+            {
+                Protocol.WriteConsoleMsg(UserIndex, "Uso: #ia <mensaje>", Protocol.FontTypeNames.FONTTYPE_INFO);
+                return true;
+            }
+
+            if (npc.MemoryHistory == null)
+                npc.MemoryHistory = new List<string>();
+
+            npc.MemoryHistory.Add(user.name + ": " + message);
+            while (npc.MemoryHistory.Count > AI_MAX_HISTORY)
+                npc.MemoryHistory.RemoveAt(0);
+
+            // Ver 5_lastdance.md: acciones simples detectadas por palabras clave, aplicadas
+            // ya mismo (no dependen de la respuesta del LLM, que puede tardar varios segundos).
+            ApplyEscortIntent(npcIndex, UserIndex, message);
+
+            // NPCs sin IsAIEnabled (comerciantes, guardias, etc.) reciben la orden de
+            // escolta/ataque de arriba, pero no tienen personalidad de LLM configurada: no
+            // tiene sentido mandarles un mensaje a Ollama por cada frase.
+            if (!npc.IsAIEnabled)
+            {
+                Protocol.WriteConsoleMsg(UserIndex, npc.name + " te escucha.", Protocol.FontTypeNames.FONTTYPE_INFO);
+                return true;
+            }
+
+            // --- ver 4_comando_integracion_red.md ---
+            // El game loop es single-threaded (procesa la cola de red cada 5ms, ver
+            // docs/wiki/13-PROTOCOLO-Y-RED.md); bloquearlo esperando la respuesta de Ollama
+            // congelaria el server entero para todos los jugadores. Por eso la llamada corre
+            // en un thread de background y el resultado se encola en _pendingReplies; recien
+            // se escribe al socket del jugador desde el propio game loop (GameLoop.TickAIChatReplies),
+            // que es el unico lugar seguro para tocar los buffers de red de un usuario.
+            string systemPrompt = BuildNpcPrompt(npcIndex, ref npc);
+            List<string> historySnapshot = new List<string>(npc.MemoryHistory);
+            short capturedUserIndex = UserIndex;
+            short capturedNpcIndex = npcIndex;
+            int capturedConnId = user.ConnID;
+            short npcCharIndex = npc.Char_Renamed.CharIndex;
+
+            _ = Task.Run(async () =>
+            {
+                string reply = await AIService.SendToNPCAsync(systemPrompt, message, historySnapshot).ConfigureAwait(false);
+                _pendingReplies.Enqueue(new PendingAIReply
+                {
+                    UserIndex = capturedUserIndex,
+                    NpcIndex = capturedNpcIndex,
+                    ConnID = capturedConnId,
+                    NpcCharIndex = npcCharIndex,
+                    Reply = reply
+                });
+            });
+
+            Protocol.WriteConsoleMsg(UserIndex, npc.name + " te está escuchando...", Protocol.FontTypeNames.FONTTYPE_INFO);
+
+            return true;
+        }
+
+        // Ver 5_lastdance.md: frases que disparan que el NPC empiece/deje de escoltar al
+        // jugador. Deteccion simple por palabras clave (sin acentos y con acentos), no
+        // depende del LLM: se aplica al instante, la respuesta en personaje llega despues.
+        private static readonly string[] FollowKeywords = { "seguime", "sígueme", "sigueme", "acompañame", "acompáñame", "acompañeme", "ven conmigo", "vení conmigo", "veni conmigo" };
+        private static readonly string[] StopFollowKeywords = { "no me sigas", "dejá de seguirme", "deja de seguirme", "quedate aca", "quedate ahí", "quedate ahi", "quédate aquí", "quedate aqui", "detente", "párate", "parate" };
+
+        // Ver 5_lastdance.md: frases que activan/desactivan el modo combate de la escolta
+        // (atacar NPCs hostiles con hechizos y golpes mientras te sigue).
+        private static readonly string[] AttackKeywords = { "ataca", "atacá", "atacalos", "atacá a los hostiles", "pelea", "peleá", "defendeme", "defiendeme", "matalos", "matá a los hostiles" };
+        private static readonly string[] StopAttackKeywords = { "no ataques", "dejá de atacar", "deja de atacar", "no pelees", "tranquilo", "en paz", "no luches" };
+
+        private static void ApplyEscortIntent(short npcIndex, short UserIndex, string message)
+        {
+            string normalized = message.ToLowerInvariant();
+
+            foreach (string keyword in FollowKeywords)
+            {
+                if (normalized.Contains(keyword))
+                {
+                    SetEscort(npcIndex, UserIndex, true);
+                    return;
+                }
+            }
+
+            foreach (string keyword in StopFollowKeywords)
+            {
+                if (normalized.Contains(keyword))
+                {
+                    SetEscort(npcIndex, UserIndex, false);
+                    return;
+                }
+            }
+
+            foreach (string keyword in AttackKeywords)
+            {
+                if (normalized.Contains(keyword))
+                {
+                    SetEscortCombat(npcIndex, UserIndex, true);
+                    return;
+                }
+            }
+
+            foreach (string keyword in StopAttackKeywords)
+            {
+                if (normalized.Contains(keyword))
+                {
+                    SetEscortCombat(npcIndex, UserIndex, false);
+                    return;
+                }
+            }
+        }
+
+        // '
+        // Activa o desactiva el modo "escolta" de un NPC hacia un jugador puntual. Es un
+        // sistema separado del de mascotas (no toca MaestroUser) para no interferir con
+        // limites de mascotas ni con la logica de tenencia real.
+
+        public static void SetEscort(short npcIndex, short UserIndex, bool escort)
+        {
+            if (npcIndex <= 0 || npcIndex > Declaraciones.MAXNPCS || !Declaraciones.Npclist[npcIndex].flags.NPCActive)
+                return;
+
+            ref var npc = ref Declaraciones.Npclist[npcIndex];
+
+            if (escort)
+            {
+                if (npc.EscortingUserIndex == UserIndex)
+                {
+                    // Ya te esta escoltando, pero puede estar peleando (el ataque a hostiles
+                    // es pasivo, ver mas abajo). Si el hostil sigue al lado, con solo soltar
+                    // el TargetNPC lo volveria a agarrar en el proximo tick y "seguime" no
+                    // tendria ningun efecto visible. Por eso "seguime" le gana al combate por
+                    // unos segundos (EscortFollowUntil): corta la pelea y vuelve con vos, sin
+                    // apagar el modo ataque para siempre (se reactiva solo si aparece otro
+                    // hostil despues).
+                    bool estabaPeleando = npc.TargetNPC != 0;
+                    npc.TargetNPC = 0;
+                    npc.EscortFollowUntil = Convert.ToInt32(Migration.GetTickCount()) + 3000;
+
+                    Protocol.WriteConsoleMsg(UserIndex, estabaPeleando
+                        ? npc.name + " deja de pelear y vuelve contigo."
+                        : npc.name + " ya te está siguiendo.", Protocol.FontTypeNames.FONTTYPE_INFO);
+                    return;
+                }
+
+                // Solo guardamos el movimiento original la primera vez, para no pisarlo si
+                // ya estaba escoltando a otro jugador y cambia de destinatario.
+                if (npc.EscortingUserIndex == 0)
+                {
+                    npc.flags.OldMovement = npc.Movement;
+                    npc.flags.OldHostil = npc.Hostile;
+                }
+
+                npc.EscortingUserIndex = UserIndex;
+                npc.Movement = AI.TipoAI.SigueEscolta;
+                npc.Hostile = 0;
+
+                // Ataca hostiles de forma pasiva desde el primer momento, sin que haga falta
+                // pedirselo con "atacá".
+                npc.EscortCombatEnabled = true;
+                EnsureCombatCapable(npcIndex);
+
+                if (UserIndex > 0 && UserIndex <= Declaraciones.MaxUsers)
+                    Declaraciones.UserList[UserIndex].EscortingNpc = npcIndex;
+
+                Protocol.WriteConsoleMsg(UserIndex, npc.name + " empieza a seguirte.", Protocol.FontTypeNames.FONTTYPE_INFO);
+            }
+            else
+            {
+                if (npc.EscortingUserIndex != UserIndex)
+                    return;
+
+                npc.EscortingUserIndex = 0;
+                npc.EscortCombatEnabled = false;
+                npc.TargetNPC = 0;
+                npc.Movement = npc.flags.OldMovement;
+                npc.Hostile = npc.flags.OldHostil;
+
+                if (UserIndex > 0 && UserIndex <= Declaraciones.MaxUsers && Declaraciones.UserList[UserIndex].EscortingNpc == npcIndex)
+                    Declaraciones.UserList[UserIndex].EscortingNpc = 0;
+
+                Protocol.WriteConsoleMsg(UserIndex, npc.name + " se queda donde está.", Protocol.FontTypeNames.FONTTYPE_INFO);
+            }
+        }
+
+        // Activa o desactiva el modo combate de la escolta: mientras te sigue, ataca a los
+        // NPCs hostiles con los que se cruza (hechizos si tiene, sino cuerpo a cuerpo). Solo
+        // tiene efecto si el NPC ya te esta escoltando; si le pedis que ataque antes de
+        // pedirle que te siga, se lo avisamos en vez de activarlo en silencio.
+        public static void SetEscortCombat(short npcIndex, short UserIndex, bool combat)
+        {
+            if (npcIndex <= 0 || npcIndex > Declaraciones.MAXNPCS || !Declaraciones.Npclist[npcIndex].flags.NPCActive)
+                return;
+
+            ref var npc = ref Declaraciones.Npclist[npcIndex];
+
+            if (npc.EscortingUserIndex != UserIndex)
+            {
+                Protocol.WriteConsoleMsg(UserIndex, "Pedile primero que te siga.", Protocol.FontTypeNames.FONTTYPE_INFO);
+                return;
+            }
+
+            npc.EscortCombatEnabled = combat;
+            if (combat)
+                EnsureCombatCapable(npcIndex);
+            else
+                npc.TargetNPC = 0;
+
+            Protocol.WriteConsoleMsg(UserIndex, combat
+                ? npc.name + " atacará a los hostiles que se crucen en el camino."
+                : npc.name + " deja de atacar.", Protocol.FontTypeNames.FONTTYPE_INFO);
+        }
+
+        // Hechizo ofensivo generico (Tormenta de Fuego, ver Dat/Hechizos.dat HECHIZO15,
+        // Target=3 => valido contra usuarios y npcs) que le damos a los NPCs de dialogo
+        // (mercaderes, etc.) que no tienen ningun hechizo propio configurado. Sin esto,
+        // pedirle a un NPC de charla que "ataque con hechizos" no tendria efecto: en
+        // Npcs.dat esos NPCs no traen LanzaSpells/Sp1.. porque nunca fueron pensados para
+        // pelear.
+        private const short DefaultEscortSpell = 15;
+
+        private static void EnsureCombatCapable(short npcIndex)
+        {
+            ref var npc = ref Declaraciones.Npclist[npcIndex];
+            if (npc.flags.LanzaSpells > 0)
+                return;
+
+            npc.flags.LanzaSpells = 1;
+            npc.Spells = new short[2];
+            npc.Spells[1] = DefaultEscortSpell;
+        }
+
+        // Ver 5_lastdance.md: cuando el jugador escoltado cambia de mapa, el NPC lo sigue en
+        // vez de abandonar la escolta. Al no ser una mascota real (no usa MaestroUser), no
+        // podemos mover NpcIndex de mapa in-place sin arriesgar el estado de areas (ver
+        // ModAreas), asi que reusamos el mismo patron que Modulo_UsUaRiOs.WarpMascotas:
+        // destruir y re-crear el NPC, pero preservando su identidad de IA (personalidad,
+        // memoria) y el modo combate.
+        public static void WarpEscortToUser(short npcIndex, short UserIndex)
+        {
+            ref var npc = ref Declaraciones.Npclist[npcIndex];
+
+            short npcType = npc.Numero;
+            bool combatEnabled = npc.EscortCombatEnabled;
+            List<string> history = npc.MemoryHistory != null ? new List<string>(npc.MemoryHistory) : new List<string>();
+            int minHp = npc.Stats.MinHp;
+
+            if (UserIndex > 0 && UserIndex <= Declaraciones.MaxUsers)
+                Declaraciones.UserList[UserIndex].EscortingNpc = 0;
+
+            QuitarNPC(npcIndex);
+
+            Declaraciones.WorldPos targetPos = Declaraciones.UserList[UserIndex].Pos;
+            short newIndex = SpawnNpc(npcType, ref targetPos, true, false);
+
+            if (newIndex == 0)
+            {
+                Protocol.WriteConsoleMsg(UserIndex, "No pudo seguirte al cambiar de mapa.", Protocol.FontTypeNames.FONTTYPE_INFO);
+                return;
+            }
+
+            ref var nuevo = ref Declaraciones.Npclist[newIndex];
+            nuevo.Stats.MinHp = minHp == 0 ? nuevo.Stats.MinHp : minHp;
+            nuevo.flags.OldMovement = nuevo.Movement;
+            nuevo.flags.OldHostil = nuevo.Hostile;
+            nuevo.EscortingUserIndex = UserIndex;
+            nuevo.EscortCombatEnabled = combatEnabled;
+            nuevo.MemoryHistory = history;
+            nuevo.Movement = AI.TipoAI.SigueEscolta;
+            nuevo.Hostile = 0;
+            nuevo.Target = 0;
+            nuevo.TargetNPC = 0;
+
+            if (combatEnabled)
+                EnsureCombatCapable(newIndex);
+
+            if (UserIndex > 0 && UserIndex <= Declaraciones.MaxUsers)
+                Declaraciones.UserList[UserIndex].EscortingNpc = newIndex;
+        }
+
+        // Arma el prompt de sistema final: contexto de mundo (WorldLore, ver
+        // 3_sistema_contexto_lore.md) + la personalidad propia del NPC.
+        private static string BuildNpcPrompt(short npcIndex, ref Declaraciones.npc npc)
+        {
+            string worldBlock = WorldLore.BuildSystemBlock(npcIndex);
+
+            if (string.IsNullOrWhiteSpace(npc.PersonalityPrompt))
+                return worldBlock;
+
+            return string.IsNullOrWhiteSpace(worldBlock) ? npc.PersonalityPrompt.Trim() : worldBlock + Environment.NewLine + npc.PersonalityPrompt.Trim();
+        }
+
+        private struct PendingAIReply
+        {
+            public short UserIndex;
+            public short NpcIndex;
+            public int ConnID;
+            public short NpcCharIndex;
+            public string Reply;
+        }
+
+        private static readonly ConcurrentQueue<PendingAIReply> _pendingReplies = new ConcurrentQueue<PendingAIReply>();
+
+        // '
+        // Drena las respuestas de IA que ya llegaron de Ollama y las entrega a sus jugadores.
+        // Se llama una vez por tick desde GameLoop (unico thread que toca los buffers de red).
+
+        public static void ProcessPendingAIReplies()
+        {
+            while (_pendingReplies.TryDequeue(out PendingAIReply pending))
+            {
+                // El jugador pudo desconectarse (o el slot fue reciclado por otra conexion)
+                // mientras esperabamos la respuesta de Ollama; en ese caso la descartamos.
+                if (pending.UserIndex <= 0 || pending.UserIndex > Declaraciones.MaxUsers)
+                    continue;
+
+                ref var user = ref Declaraciones.UserList[pending.UserIndex];
+                if (!user.flags.UserLogged || user.ConnID != pending.ConnID)
+                    continue;
+
+                string reply = pending.Reply ?? string.Empty;
+                if (reply.Length > AI_MAX_REPLY_LENGTH)
+                    reply = reply.Substring(0, AI_MAX_REPLY_LENGTH - 3) + "...";
+
+                if (pending.NpcIndex > 0 && pending.NpcIndex <= Declaraciones.MAXNPCS && Declaraciones.Npclist[pending.NpcIndex].flags.NPCActive)
+                {
+                    Declaraciones.Npclist[pending.NpcIndex].MemoryHistory ??= new List<string>();
+                    Declaraciones.Npclist[pending.NpcIndex].MemoryHistory.Add(Declaraciones.Npclist[pending.NpcIndex].name + ": " + reply);
+                    while (Declaraciones.Npclist[pending.NpcIndex].MemoryHistory.Count > AI_MAX_HISTORY)
+                        Declaraciones.Npclist[pending.NpcIndex].MemoryHistory.RemoveAt(0);
+                }
+
+                Protocol.WriteChatOverHead(pending.UserIndex, reply, pending.NpcCharIndex, ColorTranslator.ToOle(Color.Cyan));
+                Protocol.FlushBuffer(pending.UserIndex);
+            }
         }
 
         public static void DoFollow(short NpcIndex, string UserName)

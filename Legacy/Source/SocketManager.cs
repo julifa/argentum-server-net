@@ -15,15 +15,36 @@ namespace Legacy
     public class SocketManager
     {
         // Simple message structure for the queue
+        // Tipo de evento de red encolado. Los callbacks asincronos de socket corren en hilos
+        // del ThreadPool, pero TODA la logica del juego (UserList, buffers, NPCs) es
+        // single-threaded: por eso conexion, datos y desconexion se encolan aca y se procesan
+        // en orden desde el game loop (ver ProcessPendingMessages).
+        public enum QueuedEventKind
+        {
+            Data,
+            Opened,
+            Closed
+        }
+
         public class QueuedMessage
         {
+            public QueuedEventKind Kind;
             public int SocketID;
             public byte[] Data;
+            public string ClientIP;
 
             public QueuedMessage(int socketId, byte[] data)
             {
+                Kind = QueuedEventKind.Data;
                 SocketID = socketId;
                 Data = data;
+            }
+
+            public QueuedMessage(QueuedEventKind kind, int socketId, string clientIP = null)
+            {
+                Kind = kind;
+                SocketID = socketId;
+                ClientIP = clientIP;
             }
         }
 
@@ -62,7 +83,6 @@ namespace Legacy
         // Simple synchronized message queue
         private static readonly Queue<QueuedMessage> _messageQueue = new Queue<QueuedMessage>();
         private static readonly object _messageQueueLock = new object();
-        private static System.Timers.Timer _messageTimer;
 
         // Lock objects
         private static readonly object _socketStatesLock = new object();
@@ -95,11 +115,13 @@ namespace Legacy
             _listeningPort = port;
 
             // Initialize the message queue timer using System.Timers.Timer
-            _messageTimer = new System.Timers.Timer(10d); // Check queue every 10ms
-            _messageTimer.Elapsed += ProcessMessageQueue;
-            _messageTimer.AutoReset = true;
-            _messageTimer.Start();
-
+            // NO se arranca ningun timer aca a proposito. Antes habia un System.Timers.Timer
+            // de 10ms drenando esta misma cola, pero su evento Elapsed corre en un hilo del
+            // ThreadPool (no en el hilo principal, pese a lo que decia el comentario original):
+            // procesaba paquetes EN PARALELO con el game loop, que ya drena la cola cada 5ms
+            // via TickConnection -> wskapiAO.ProcessNetworkMessages(). Dos hilos tocando
+            // UserList y los clsByteQueue de entrada/salida corrompian los buffers
+            // ("Not enough data in the queue") y terminaban tirando la conexion del jugador.
             StartListening();
         }
 
@@ -131,10 +153,23 @@ namespace Legacy
                     }
                 }
 
-                // Process message on the main thread
+                // Se despacha en el hilo que llama a ProcessPendingMessages (game loop).
                 if (message is not null)
                 {
-                    DataReceived?.Invoke(message.SocketID, message.Data);
+                    switch (message.Kind)
+                    {
+                        case QueuedEventKind.Opened:
+                            ConnectionReceived?.Invoke(message.SocketID, message.ClientIP);
+                            break;
+
+                        case QueuedEventKind.Closed:
+                            ConnectionClosed?.Invoke(message.SocketID);
+                            break;
+
+                        default:
+                            DataReceived?.Invoke(message.SocketID, message.Data);
+                            break;
+                    }
                 }
             }
         }
@@ -197,8 +232,10 @@ namespace Legacy
                 // Get client IP
                 string clientIP = ((IPEndPoint)socket.RemoteEndPoint).Address.ToString();
 
-                // Notify about the new connection
-                ConnectionReceived?.Invoke(socketID, clientIP);
+                // Se encola: AcceptCallback corre en un hilo del ThreadPool y el handler toca
+                // UserList, que solo puede tocarse desde el game loop.
+                lock (_messageQueueLock)
+                    _messageQueue.Enqueue(new QueuedMessage(QueuedEventKind.Opened, socketID, clientIP));
 
                 // Begin receiving data from the client
                 StartReceive(state);
@@ -602,8 +639,12 @@ namespace Legacy
                 // Other errors during shutdown/close
             }
 
-            // Notify about the closed connection
-            ConnectionClosed?.Invoke(socketID);
+            // Se encola en vez de invocarse directo: CloseSocketInternal puede llamarse desde
+            // los callbacks asincronos de send/receive (hilos del ThreadPool), y el handler
+            // termina en Cerrar_Usuario, que toca estado del juego. Encolarlo ademas preserva
+            // el orden real: los datos pendientes de ese socket se procesan antes del cierre.
+            lock (_messageQueueLock)
+                _messageQueue.Enqueue(new QueuedMessage(QueuedEventKind.Closed, socketID));
         }
 
         /// <summary>
@@ -627,15 +668,6 @@ namespace Legacy
     /// </summary>
         public static void Shutdown()
         {
-            // Stop the message processing timer
-            if (_messageTimer is not null)
-            {
-                _messageTimer.Stop();
-                _messageTimer.Elapsed -= ProcessMessageQueue;
-                _messageTimer.Dispose();
-                _messageTimer = null;
-            }
-
             // Clear the message queue
             lock (_messageQueueLock)
                 _messageQueue.Clear();

@@ -176,9 +176,15 @@ namespace Legacy
                 if (Declaraciones.Npclist[TargetNPC].Stats.MinHp < 1)
                 {
                     Declaraciones.Npclist[TargetNPC].Stats.MinHp = 0;
+                    // Igual que en NpcDañoNpc: mascota real -> exp para el MaestroUser; NPC en
+                    // modo escolta -> exp para el jugador al que esta escoltando.
                     if (Declaraciones.Npclist[NpcIndex].MaestroUser > 0)
                     {
                         NPCs.MuereNpc(TargetNPC, Declaraciones.Npclist[NpcIndex].MaestroUser);
+                    }
+                    else if (Declaraciones.Npclist[NpcIndex].EscortingUserIndex > 0)
+                    {
+                        NPCs.MuereNpc(TargetNPC, Declaraciones.Npclist[NpcIndex].EscortingUserIndex);
                     }
                     else
                     {

@@ -1192,6 +1192,9 @@ namespace Legacy
             [VBFixedArray(MAXMASCOTAS)]
             public short[] MascotasType;
             public short NroMascotas;
+            // Ver 5_lastdance.md: NPC (no-mascota) que me esta escoltando via chat con IA
+            // (ver NPCs.SetEscort). Permite encontrarlo en O(1) cuando cambio de mapa.
+            public short EscortingNpc;
             // UPGRADE_WARNING: Puede que necesite inicializar las matrices de la estructura Stats, antes de poder utilizarlas. Haga clic aquí para obtener más información: 'ms-help://MS.VSCC.v90/dv_commoner/local/redirect.htm?keyword="814DF224-76BD-4BB4-BFFB-EA359CB9FC48"'
             public UserStats Stats;
             public UserFlags flags;
@@ -1370,12 +1373,37 @@ namespace Legacy
             // Hogar
             public byte Ciudad;
 
+            // --- IA local (Ollama) - ver 1_arquitectura_e_intercepcion.md ---
+            // Habilita el dialogo por IA generativa para este NPC puntual.
+            public bool IsAIEnabled;
+            // Prompt de sistema / personalidad que se antepone a cada consulta al modelo local.
+            public string PersonalityPrompt;
+            // Historial acotado de la conversacion actual (se resetea junto con el NPC/sesion).
+            public List<string> MemoryHistory;
+
+            // Modo "escolta": jugador al que este NPC sigue por pedido via chat con IA
+            // (ver NPCs.SetEscort). Separado de MaestroUser a proposito, para no interferir
+            // con el sistema real de mascotas (limites, tenencia, etc.).
+            public short EscortingUserIndex;
+            // Mientras escolta: si esta activo, ataca (con hechizos si tiene, sino cuerpo a
+            // cuerpo) a los NPCs hostiles que encuentre en su camino, SIN que haga falta
+            // pedirselo (se activa solo al empezar a escoltar). Se puede desactivar por chat
+            // (ver AttackKeywords / StopAttackKeywords en MODULO_NPCs.cs).
+            public bool EscortCombatEnabled;
+            // Ventana (Migration.GetTickCount(), ms) durante la cual "seguime" le gana al
+            // combate: aunque EscortCombatEnabled siga activo, no busca ni ataca hostiles,
+            // solo camina hacia el jugador. Sin esto, si le pedis que te siga estando al lado
+            // de un hostil, lo volveria a enganchar en el proximo tick y el comando no
+            // tendria ningun efecto visible.
+            public int EscortFollowUntil;
+
             // UPGRADE_TODO: Se debe llamar a "Initialize" para inicializar instancias de esta estructura. Haga clic aquí para obtener más información: 'ms-help://MS.VSCC.v90/dv_commoner/local/redirect.htm?keyword="B4BFF9E0-8631-45CF-910E-62AB3970F27B"'
             public void Initialize()
             {
                 // UPGRADE_WARNING: El límite inferior de la matriz Drop ha cambiado de 1 a 0. Haga clic aquí para obtener más información: 'ms-help://MS.VSCC.v90/dv_commoner/local/redirect.htm?keyword="0F1C9BE1-AF9D-476E-83B1-17D43BECFF20"'
                 Drop = new tDrops[(MAX_NPC_DROPS + 1)];
                 Invent.Initialize();
+                MemoryHistory = new List<string>();
             }
         }
 

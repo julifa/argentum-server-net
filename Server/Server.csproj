@@ -11,4 +11,19 @@
     <ProjectReference Include="..\Legacy\Legacy.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="world_lore.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="Server.ini;Dat\**;Maps\**;Charfile\**;logs\.gitkeep">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Fuente VB6 original, solo de referencia: no se compila ni se copia al build. -->
+    <Compile Remove="Codigo\**" />
+    <None Remove="Codigo\**" />
+  </ItemGroup>
+
 </Project>

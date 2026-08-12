@@ -25,6 +25,10 @@ namespace Legacy
         public static int timerAIInterval = 100;
         private readonly static int connectionTimerInterval = 5;
 
+        // Ver 4_comando_integracion_red.md: entrega de respuestas de IA (Ollama) que llegaron
+        // en background mientras corria el resto del game loop.
+        private readonly static int aiChatRepliesInterval = 100;
+
         // Últimos tiempos de ejecución
         private static double lastPiqueteC = 0d;
         private static double lastPacketResend = 0d;
@@ -38,6 +42,7 @@ namespace Legacy
         private static double lastKillLog = 0d;
         private static double lastTimerAI = 0d;
         private static double lastConnection = 0d;
+        private static double lastAiChatReplies = 0d;
 
         private static void OnExit(object sender, EventArgs e)
         {
@@ -134,6 +139,12 @@ namespace Legacy
                 {
                     TickConnection();
                     lastConnection = now;
+                }
+
+                if (now - lastAiChatReplies >= aiChatRepliesInterval)
+                {
+                    TickAIChatReplies();
+                    lastAiChatReplies = now;
                 }
 
                 // Pausa mínima para evitar uso excesivo de CPU
@@ -250,13 +261,25 @@ namespace Legacy
                 var loopTo = Declaraciones.MaxUsers;
                 for (i = 1; i <= loopTo; i++)
                 {
-                    if (Declaraciones.UserList[i].ConnIDValida)
+                    if (!Declaraciones.UserList[i].ConnIDValida)
+                        continue;
+
+                    // Cada usuario se procesa de forma aislada: si el buffer de uno solo
+                    // quedo en un estado invalido (bug preexistente de clsByteQueue), no
+                    // debe cortar el reenvio del resto de los usuarios en este tick, ni
+                    // seguir tirando la misma excepcion cada 10ms para siempre.
+                    try
                     {
                         if (Declaraciones.UserList[i].outgoingData.length > 0)
                         {
                             string argdatos = Declaraciones.UserList[i].outgoingData.ReadASCIIStringFixed(Declaraciones.UserList[i].outgoingData.length);
                             TCP.EnviarDatosASlot(i, ref argdatos);
                         }
+                    }
+                    catch (Exception userEx)
+                    {
+                        Console.WriteLine($"TickPacketResend: buffer de salida invalido para el usuario {i}, se resetea. " + userEx.Message);
+                        Declaraciones.UserList[i].outgoingData = new clsByteQueue();
                     }
                 }
             }
@@ -780,7 +803,11 @@ namespace Legacy
 
                                         if (mapa > 0)
                                         {
-                                            if (Declaraciones.MapInfo_Renamed[mapa].NumUsers > 0)
+                                            // Ver 5_lastdance.md: un NPC en modo escolta tiene que seguir
+                                            // tickeando aunque su mapa actual se haya quedado sin usuarios
+                                            // (ej. el jugador escoltado ya se fue) -- si no, nunca detecta
+                                            // el cambio de mapa (SeguirEscolta) y se queda atras para siempre.
+                                            if (Declaraciones.MapInfo_Renamed[mapa].NumUsers > 0 || withBlock.EscortingUserIndex > 0)
                                             {
                                                 if (withBlock.Movement != AI.TipoAI.ESTATICO)
                                                 {
@@ -809,6 +836,13 @@ namespace Legacy
         private static void TickConnection()
         {
             wskapiAO.ProcessNetworkMessages();
+        }
+
+        // Ver 4_comando_integracion_red.md: entrega las respuestas de IA (Ollama) que
+        // terminaron de procesarse en background desde el ultimo tick.
+        private static void TickAIChatReplies()
+        {
+            NPCs.ProcessPendingAIReplies();
         }
 
         // TODO: esta funcion estaba suelta en el frmMain, ver donde deberia reubicarla

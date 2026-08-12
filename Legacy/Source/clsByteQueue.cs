@@ -270,9 +270,17 @@ namespace Legacy
             if (Value is null)
                 Value = string.Empty;
 
-            short length = Convert.ToInt16(Value.Length);
-            byte[] lengthBytes = BitConverter.GetBytes(length);
             byte[] valueBytes = Encoding.GetEncoding("Windows-1252").GetBytes(Value);
+
+            // El prefijo de longitud DEBE ser la cantidad de bytes realmente escritos
+            // (valueBytes.Length), no Value.Length (cantidad de chars .NET/UTF-16).
+            // Para texto ASCII/Latin normal coinciden, pero si el string trae un caracter
+            // fuera de Windows-1252 representado como par subrogado (2 chars en .NET, ej.
+            // emojis que suele generar un LLM), el encoder lo colapsa a UN solo byte '?':
+            // el largo declarado quedaba en 2 pero se escribia 1 byte real, desincronizando
+            // el stream de esa conexion desde ese mensaje en adelante.
+            short length = Convert.ToInt16(valueBytes.Length);
+            byte[] lengthBytes = BitConverter.GetBytes(length);
 
             var combinedBytes = new byte[(lengthBytes.Length + valueBytes.Length)];
             Array.Copy(lengthBytes, 0, combinedBytes, 0, lengthBytes.Length);
